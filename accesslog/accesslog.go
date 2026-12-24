@@ -109,7 +109,8 @@ func new(ctx context.Context, opts ...Option) app.HandlerFunc {
 		data := dataPool.Get().(*Data) //nolint:forcetypeassert,errcheck // We store nothing else in the pool
 		// no need for a reset, as long as we always override everything
 		data.Pid = pid
-		data.Timestamp = timestamp
+		// timestamp is refreshed concurrently, load its value instead of copying the atomic.Value
+		data.Timestamp.Store(timestamp.Load())
 		// put data back in the pool
 		defer dataPool.Put(data)
 
@@ -135,7 +136,7 @@ func new(ctx context.Context, opts ...Option) app.HandlerFunc {
 		if cfg.format == defaultTagFormat {
 			// format log to buffer
 			_, _ = buf.WriteString(fmt.Sprintf(defaultFormat,
-				timestamp,
+				timestamp.Load(),
 				c.Response.StatusCode(),
 				data.Stop.Sub(data.Start),
 				c.Method(),
@@ -147,6 +148,7 @@ func new(ctx context.Context, opts ...Option) app.HandlerFunc {
 		}
 
 		// Loop over template parts execute dynamic parts and add fixed parts to the buffer
+		var err error // requests run concurrently, so they must not share this variable
 		for i, logFunc := range logFunChain {
 			if logFunc == nil {
 				_, _ = buf.Write(tmplChain[i]) //nolint:errcheck // This will never fail
