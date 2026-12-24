@@ -43,11 +43,14 @@ package accesslog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cloudwego/hertz/pkg/protocol"
 
@@ -122,6 +125,64 @@ func TestRespBody(t *testing.T) {
 	w = request.Result()
 	assert.DeepEqual(t, 200, w.StatusCode())
 	assert.DeepEqual(t, postBody+"\n", buf.String()[len(buf.String())-len(postBody)-1:])
+}
+
+// The timestamp is refreshed in the background while requests read it,
+// so this test should also run with the race detector.
+func TestTimestamp(t *testing.T) {
+	hlog.SetOutput(io.Discard)
+	for format, want := range map[string]string{
+		defaultTagFormat:  `^ \d{2}:\d{2}:\d{2} \| 200 \| .+ \| GET     \| /ping $`,
+		"${time} ${path}": `^\d{2}:\d{2}:\d{2} /ping$`,
+	} {
+		t.Run(format, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			wantLine := regexp.MustCompile(want)
+			engine := route.NewEngine(config.NewOptions([]config.Option{}))
+			engine.Use(NewWithContext(ctx,
+				WithFormat(format),
+				WithTimeInterval(time.Microsecond),
+				WithAccessLogFunc(func(ctx context.Context, line string, v ...interface{}) {
+					if !wantLine.MatchString(line) {
+						t.Fatalf("unexpected access log: %q", line)
+					}
+				}),
+			))
+			engine.GET("/ping", func(ctx context.Context, c *app.RequestContext) {})
+			for i := 0; i < 100; i++ {
+				ut.PerformRequest(engine, "GET", "/ping", nil)
+				time.Sleep(10 * time.Microsecond)
+			}
+		})
+	}
+}
+
+// An error returned by a tag must only affect the log line of its own request.
+func TestTagError(t *testing.T) {
+	hlog.SetOutput(io.Discard)
+	calls := 0
+	Tags["flaky"] = func(output Buffer, c *app.RequestContext, data *Data, extraParam string) (int, error) {
+		calls++
+		if calls == 1 {
+			return 0, errors.New("boom")
+		}
+		return output.WriteString("ok")
+	}
+	defer delete(Tags, "flaky")
+
+	var lines []string
+	engine := route.NewEngine(config.NewOptions([]config.Option{}))
+	engine.Use(New(
+		WithFormat("${flaky} ${path}"),
+		WithAccessLogFunc(func(ctx context.Context, line string, v ...interface{}) {
+			lines = append(lines, line)
+		}),
+	))
+	engine.GET("/ping", func(ctx context.Context, c *app.RequestContext) {})
+	ut.PerformRequest(engine, "GET", "/ping", nil)
+	ut.PerformRequest(engine, "GET", "/ping", nil)
+	assert.DeepEqual(t, []string{"boom", "ok /ping"}, lines)
 }
 
 // go test -v -run=^$ -bench=Benchmark_Logger -benchmem -count=4
